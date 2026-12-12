@@ -13,11 +13,11 @@ import { Devs } from "@utils/constants";
 import { getCurrentGuild } from "@utils/discord";
 import { t } from "@utils/i18n";
 import { Logger } from "@utils/Logger";
+import { parseUrl } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import { findByCodeLazy, findByPropsLazy, proxyLazyWebpack } from "@webpack";
 import { ChannelStore, ConfirmModal, DraftType, EmojiStore, FluxDispatcher, Forms, GuildMemberStore, IconUtils, openModal, PermissionsBits, PermissionStore, StickersStore, UploadHandler, UserSettingsActionCreators, UserSettingsProtoStore, UserStore } from "@webpack/common";
 import { applyPalette, GIFEncoder, quantize } from "gifenc";
-import type { ReactNode } from "react";
 
 const BINARY_READ_OPTIONS = findByPropsLazy("readerFactory");
 
@@ -52,15 +52,13 @@ const enum EmojiIntentions {
 
 const IS_BYPASSEABLE_INTENTION = `[${EmojiIntentions.CHAT},${EmojiIntentions.GUILD_STICKER_RELATED_EMOJI}].includes(fakeNitroIntention)`;
 
-const enum FakeNoticeType {
-    Sticker,
-    Emoji
-}
-
 const fakeNitroEmojiRegex = /\/emojis\/(\d+?)\.(png|webp|gif)/;
 const fakeNitroStickerRegex = /\/stickers\/(\d+?)\./;
 const fakeNitroGifStickerRegex = /\/attachments\/\d+?\/\d+?\/(\d+?)\.gif/;
 const hyperLinkRegex = /\[.+?\]\((https?:\/\/.+?)\)/;
+const hyperLinkOnlyRegex = new RegExp(`^${hyperLinkRegex.source}$`);
+
+const logger = new Logger("FakeNitro");
 
 const settings = definePluginSettings({
     enableEmojiBypass: {
@@ -127,6 +125,110 @@ const settings = definePluginSettings({
     }
 });
 
+function getGifSticker(url: string) {
+    const match = url.match(fakeNitroGifStickerRegex);
+    return match && StickersStore.getStickerById(match[1]);
+}
+
+function isStickerLink(url: string) {
+    return fakeNitroStickerRegex.test(url) || !!getGifSticker(url);
+}
+
+function getStickerId(url: string) {
+    return url.match(fakeNitroStickerRegex)?.[1] ?? getGifSticker(url)?.id;
+}
+
+function getFakeSticker(item: string) {
+    const imgMatch = item.match(fakeNitroStickerRegex);
+    if (imgMatch) {
+        const stickerName = StickersStore.getStickerById(imgMatch[1])?.name ?? parseUrl(item)?.searchParams.get("name") ?? "FakeNitroSticker";
+        return {
+            format_type: 1,
+            id: imgMatch[1],
+            name: stickerName,
+            fake: true
+        };
+    }
+
+    const sticker = getGifSticker(item);
+    if (sticker) {
+        return {
+            format_type: 2,
+            id: sticker.id,
+            name: sticker.name,
+            fake: true
+        };
+    }
+
+    return null;
+}
+
+/** Message content items that are rendered as fake stickers */
+function getStickerContentItems(content: string) {
+    const contentItems = content.split(/\s/);
+
+    let items: string[] = [];
+    if (settings.store.transformCompoundSentence || contentItems.length === 1) {
+        items = contentItems;
+    } else if (hyperLinkOnlyRegex.test(content)) {
+        items = [content];
+    }
+
+    return items.filter(item => {
+        // Links wrapped in <> have their embed suppressed, so they are kept as plain links
+        if (item.includes("<http")) {
+            return false;
+        }
+
+        return settings.store.transformCompoundSentence || item.startsWith("http") || hyperLinkRegex.test(item);
+    });
+}
+
+function transformLink(node: any, stickerItems: string[]) {
+    if (node.type !== "link" && node.type !== "attachmentLink") {
+        return node;
+    }
+
+    const target: string = node.target ?? node.attachmentUrl ?? node.value?.url;
+    if (!target) return node;
+
+    if (settings.store.transformStickers) {
+        // Only remove the link if it is rendered as a sticker, otherwise the message could end up blank
+        const stickerId = getStickerId(target);
+        if (stickerId && stickerItems.some(item => getStickerId(item) === stickerId)) {
+            return [];
+        }
+    }
+
+    const match = settings.store.transformEmojis && target.match(fakeNitroEmojiRegex);
+    if (!match) {
+        return node;
+    }
+
+    const [, id, extension] = match;
+    const params = parseUrl(target)?.searchParams;
+    const name = EmojiStore.getCustomEmojiById(id)?.name ?? params?.get("name") ?? "FakeNitroEmoji";
+    const emoji = {
+        name: `:${name}:`,
+        animated: extension === "gif" || params?.get("animated") === "true",
+        fake: true
+    };
+
+    // New Discord markdown AST
+    if (node.value) {
+        return {
+            type: "emoji",
+            value: {
+                type: "custom",
+                value: { ...emoji, id }
+            }
+        };
+    }
+
+    // Legacy markdown AST
+    return { type: "customEmoji", emojiId: id, ...emoji };
+}
+
 function hasPermission(channelId: string, permission: bigint) {
     const channel = ChannelStore.getChannel(channelId);
 
@@ -179,54 +281,83 @@ export default definePlugin({
     settings,
 
     patches: [
+        // Nitro perk checks in ProductCatalog. `.` gaps tolerate both `fn(Perk,u)` and `(0,mod.fn)(Perk,u)`
         {
-            // Nitro's perk checks, matched by the perk each one tests: Discord keeps them inline in its permissions
-            // object on Stable and as separate functions in its product catalog on Canary
-            find: ".STREAM_HIGH_QUALITY,",
+            find: '"ProductCatalog.tsx"',
             replacement: [
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.STICKERS_EVERYWHERE,\i\)\})/,
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.STICKERS_EVERYWHERE,\i\)\})/,
                     replace: "return true;",
                     predicate: () => settings.store.enableStickerBypass
                 },
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.INCREASED_VIDEO_UPLOAD_QUALITY,\i\)\})/,
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.INCREASED_VIDEO_UPLOAD_QUALITY,\i\)\})/,
                     replace: "return true;",
                     predicate: () => settings.store.enableStreamQualityBypass
                 },
                 {
-                    match: /(?<=\{)(?=return"high"===\i\?\i\(\i\.\i\.STREAM_HIGH_QUALITY,\i\))/,
+                    // Stream quality: `function (quality, user){return"high"===quality?...}`
+                    match: /(?<=\{)(?=return"high"===\i\?)/,
                     replace: "return true;",
                     predicate: () => settings.store.enableStreamQualityBypass
                 },
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.CLIENT_THEMES,\i\)\})/,
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.CLIENT_THEMES,\i\)\})/,
                     replace: "return true;"
                 },
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.APP_ICONS,\i\)\})/,
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.APP_ICONS,\i\)\})/,
+                    replace: "return true;"
+                },
+                // Collectibles: avatar decorations, profile effects, nameplates, frames
+                {
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.PREMIUM_COLLECTIBLES,\i\)\})/,
+                    replace: "return true;"
+                },
+                {
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.ANIMATED_AVATAR,\i\)\})/,
+                    replace: "return true;"
+                },
+                {
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.PROFILE_PREMIUM_FEATURES,\i\)\})/,
                     replace: "return true;"
                 }
             ]
         },
+        // Older Discord: named canUse* helpers (still present on some channels)
         {
-            find: '"ProductCatalog.tsx"',
+            find: "canUseCustomStickersEverywhere:",
+            noWarn: true,
             replacement: [
-                // Collectibles covers avatar decorations, profile effects, nameplates and profile frames
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.PREMIUM_COLLECTIBLES,\i\)\})/,
-                    replace: "return true;"
+                    match: /canUseCustomStickersEverywhere:/,
+                    replace: "$&()=>true,_$&",
+                    predicate: () => settings.store.enableStickerBypass,
+                    noWarn: true
                 },
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.ANIMATED_AVATAR,\i\)\})/,
-                    replace: "return true;"
+                    match: /canUseHighVideoUploadQuality:/,
+                    replace: "$&()=>true,_$&",
+                    predicate: () => settings.store.enableStreamQualityBypass,
+                    noWarn: true
                 },
-                // Profile banners
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.PROFILE_PREMIUM_FEATURES,\i\)\})/,
-                    replace: "return true;"
+                    match: /canStreamQuality:/,
+                    replace: "$&()=>true,_$&",
+                    predicate: () => settings.store.enableStreamQualityBypass,
+                    noWarn: true
+                },
+                {
+                    match: /canUseClientThemes:/,
+                    replace: "$&()=>true,_$&",
+                    noWarn: true
+                },
+                {
+                    match: /canUsePremiumAppIcons:/,
+                    replace: "$&()=>true,_$&",
+                    noWarn: true
                 }
-            ],
+            ]
         },
         // Patch the emoji picker in voice calls to not be bypassed by fake nitro
         {
@@ -291,7 +422,7 @@ export default definePlugin({
             find: "#{intl::STREAM_FPS_OPTION}",
             predicate: () => settings.store.enableStreamQualityBypass,
             replacement: {
-                match: /guildPremiumTier:\i\.\i\.TIER_\d,?/g,
+                match: /guildPremiumTier:(?:\i\.\i\.TIER_\d|\d),?/g,
                 replace: ""
             }
         },
@@ -329,10 +460,34 @@ export default definePlugin({
         {
             find: '["strong","em","u","text","inlineCode","s","spoiler"]',
             predicate: () => settings.store.transformEmojis || settings.store.transformStickers,
-            replacement: {
-                match: /\(\{ast:(\i)(?=,inline:\i)/,
-                replace: "({ast:$self.transformAst($1)"
-            }
+            replacement: [
+                {
+                    match: /\(\{ast:(\i)(?=,inline:\i,.{0,70}?messageContent:(\i))/,
+                    replace: "({ast:$self.transformAst($1,$2)"
+                },
+                {
+                    // Fallback when messageContent is not in the same object literal
+                    match: /\(\{ast:(\i)(?=,inline:\i)/,
+                    replace: "({ast:$self.transformAst($1,void 0)",
+                    noWarn: true
+                }
+            ]
+        },
+        {
+            find: "#{intl::UNABLE_TO_PARSE_CONTENT}",
+            predicate: () => settings.store.transformEmojis || settings.store.transformStickers,
+            replacement: [
+                {
+                    match: /\i\?\.ast\?\?\i(?<=let{content:(\i),parsed:.+?)/,
+                    replace: "$self.transformAst($&,$1)"
+                },
+                {
+                    // Forward the fake flag to the emoji popout when using native Markdown.
+                    predicate: () => settings.store.transformEmojis,
+                    match: /emojiId:String\((\i)\.id\),jumboable:/,
+                    replace: "fake:$1.fake,$&"
+                }
+            ]
         },
         {
             find: "}renderStickersAccessories(",
@@ -357,43 +512,9 @@ export default definePlugin({
                 }
             ]
         },
-        {
-            find: "#{intl::STICKER_POPOUT_UNJOINED_PRIVATE_GUILD_DESCRIPTION}",
-            predicate: () => settings.store.transformStickers,
-            replacement: [
-                {
-                    // Export the renderable sticker to be used in the fake nitro sticker notice
-                    match: /let{renderableSticker:(\i).{0,270}sticker:\i,channel:\i,/,
-                    replace: (m, renderableSticker) => `${m}fakeNitroRenderableSticker:${renderableSticker},`
-                },
-                {
-                    // Add the fake nitro sticker notice
-                    match: /(let \i,{sticker:\i,channel:\i,closePopout:\i.+?}=(\i).+?;)(.+?description:)(\i)(?=,sticker:\i)/,
-                    replace: (_, rest, props, rest2, reactNode) => `${rest}let{fakeNitroRenderableSticker}=${props};${rest2}$self.addFakeNotice(${FakeNoticeType.Sticker},${reactNode},!!fakeNitroRenderableSticker?.fake)`
-                }
-            ]
-        },
-        {
-            find: ".EMOJI_UPSELL_POPOUT_MORE_EMOJIS_OPENED,",
-            predicate: () => settings.store.transformEmojis,
-            replacement: {
-                // Export the emoji node to be used in the fake nitro emoji notice
-                match: /isDiscoverable:\i,shouldHideRoleSubscriptionCTA:\i,(?<={node:(\i),.+?)/,
-                replace: (m, node) => `${m}fakeNitroNode:${node},`
-            }
-        },
-        {
-            find: "#{intl::EMOJI_POPOUT_UNJOINED_DISCOVERABLE_GUILD_DESCRIPTION}",
-            predicate: () => settings.store.transformEmojis,
-            replacement: {
-                // Add the fake nitro emoji notice
-                match: /(?<=emojiDescription:)(\i)(?<=\1=function\(\i\)\{let\{sourceType:.+?)/,
-                replace: (_, reactNode) => `$self.addFakeNotice(${FakeNoticeType.Emoji},${reactNode},!!arguments[0]?.fakeNitroNode?.fake)`
-            }
-        },
         // Separate patch for allowing using custom app icons
         {
-            find: ".canKeepDesktopIconWithoutPremium(",
+            find: "getCurrentDesktopIcon(),",
             replacement: {
                 match: /\i\.\i\.isPremium\(\i\.\i\.getCurrentUser\(\)\)/,
                 replace: "true"
@@ -500,46 +621,14 @@ export default definePlugin({
     },
 
     patchFakeNitroStickers(stickers: Array<any>, message: Message) {
-        const itemsToMaybePush: Array<string> = [];
+        const gifAttachmentUrls = message.attachments
+            .filter(attachment => attachment.content_type === "image/gif")
+            .map(attachment => attachment.url);
 
-        const contentItems = message.content.split(/\s/);
-        if (settings.store.transformCompoundSentence) itemsToMaybePush.push(...contentItems);
-        else if (contentItems.length === 1) itemsToMaybePush.push(contentItems[0]);
-
-        itemsToMaybePush.push(...message.attachments.filter(attachment => attachment.content_type === "image/gif").map(attachment => attachment.url));
-
-        for (const item of itemsToMaybePush) {
-            if (!settings.store.transformCompoundSentence && !item.startsWith("http") && !hyperLinkRegex.test(item)) continue;
-
-            const imgMatch = item.match(fakeNitroStickerRegex);
-            if (imgMatch) {
-                let url: URL | null = null;
-                try {
-                    url = new URL(item);
-                } catch { }
-
-                const stickerName = StickersStore.getStickerById(imgMatch[1])?.name ?? url?.searchParams.get("name") ?? "FakeNitroSticker";
-                stickers.push({
-                    format_type: 1,
-                    id: imgMatch[1],
-                    name: stickerName,
-                    fake: true
-                });
-
-                continue;
-            }
-
-            const gifMatch = item.match(fakeNitroGifStickerRegex);
-            if (gifMatch) {
-                if (!StickersStore.getStickerById(gifMatch[1])) continue;
-
-                const stickerName = StickersStore.getStickerById(gifMatch[1])?.name ?? "FakeNitroSticker";
-                stickers.push({
-                    format_type: 2,
-                    id: gifMatch[1],
-                    name: stickerName,
-                    fake: true
-                });
+        for (const item of [...getStickerContentItems(message.content), ...gifAttachmentUrls]) {
+            const sticker = getFakeSticker(item);
+            if (sticker) {
+                stickers.push(sticker);
             }
         }
 
@@ -549,7 +638,7 @@ export default definePlugin({
     shouldIgnoreEmbed(embed: Message["embeds"][number], message: Message) {
         try {
             const contentItems = message.content.split(/\s/);
-            if (contentItems.length > 1 && !settings.store.transformCompoundSentence) return false;
+            if (contentItems.length > 1 && !settings.store.transformCompoundSentence && !hyperLinkOnlyRegex.test(message.content)) return false;
 
             switch (embed.type) {
                 case "image": {
@@ -558,117 +647,57 @@ export default definePlugin({
                     if (
                         !settings.store.transformCompoundSentence
                         && !contentItems.some(item => item === url || item.match(hyperLinkRegex)?.[1] === url)
+                        && !hyperLinkOnlyRegex.test(message.content)
                     ) return false;
 
                     if (settings.store.transformEmojis) {
                         if (fakeNitroEmojiRegex.test(url)) return true;
                     }
 
-                    if (settings.store.transformStickers) {
-                        if (fakeNitroStickerRegex.test(url)) return true;
-
-                        const gifMatch = url.match(fakeNitroGifStickerRegex);
-                        if (gifMatch) {
-                            // There is no way to differentiate a regular gif attachment from a fake nitro animated sticker, so we check if the StickersStore contains the id of the fake sticker
-                            if (StickersStore.getStickerById(gifMatch[1])) return true;
-                        }
+                    if (settings.store.transformStickers && isStickerLink(url)) {
+                        return true;
                     }
 
                     break;
                 }
             }
         } catch (e) {
-            new Logger("FakeNitro").error("Error in shouldIgnoreEmbed:", e);
+            logger.error("Error in shouldIgnoreEmbed:", e);
         }
 
         return false;
     },
 
     filterAttachments(attachments: Message["attachments"]) {
-        return attachments.filter(attachment => {
-            if (attachment.content_type !== "image/gif") return true;
-
-            const match = attachment.url.match(fakeNitroGifStickerRegex);
-            if (match) {
-                // There is no way to differentiate a regular gif attachment from a fake nitro animated sticker, so we check if the StickersStore contains the id of the fake sticker
-                if (StickersStore.getStickerById(match[1])) return false;
-            }
-
-            return true;
-        });
+        return attachments.filter(attachment =>
+            attachment.content_type !== "image/gif" || !getGifSticker(attachment.url)
+        );
     },
 
-    transformAst(ast: any[]) {
+    transformAst(ast: any[], content: string | undefined) {
         try {
             if (!settings.store.transformCompoundSentence && ast.length > 1) {
                 return ast;
             }
-            // Sticker links become real stickers later, so drop them to avoid showing both
-            if (settings.store.transformStickers) {
-                ast = ast.filter(node => {
-                    const { type, target } = node;
 
-                    if (type !== "link") return true;
-                    if (fakeNitroStickerRegex.test(target)) return false;
+            const stickerItems = getStickerContentItems(content ?? "");
+            return ast.flatMap(node => {
+                if (node.type !== "paragraph" || !Array.isArray(node.value)) {
+                    return transformLink(node, stickerItems);
+                }
 
-                    const gifStickerLinkMatch = target.match(fakeNitroGifStickerRegex);
-                    const isGifStickerLink = gifStickerLinkMatch && StickersStore.getStickerById(gifStickerLinkMatch[1]);
+                if (!settings.store.transformCompoundSentence && node.value.length > 1) {
+                    return node;
+                }
 
-                    return !isGifStickerLink;
-                });
-            }
-
-            if (settings.store.transformEmojis) {
-                ast = ast.map(node => {
-                    const { type, target } = node;
-
-                    if (type !== "link") return node;
-
-                    const fakeNitroMatch = target.match(fakeNitroEmojiRegex);
-                    if (!fakeNitroMatch) return node;
-
-                    let url: URL | null = null;
-                    try {
-                        url = new URL(target);
-                    } catch { }
-
-                    const emojiId = fakeNitroMatch[1];
-                    const emojiName = EmojiStore.getCustomEmojiById(emojiId)?.name ?? url?.searchParams.get("name") ?? "FakeNitroEmoji";
-                    const animated = fakeNitroMatch[2] === "gif" || url?.searchParams.get("animated") === "true";
-
-                    return {
-                        animated,
-                        emojiId,
-                        name: `:${emojiName}:`,
-                        type: "customEmoji",
-                        fake: true
-                    };
-                });
-            }
+                const value = node.value.flatMap((child: any) => transformLink(child, stickerItems));
+                return value.length ? { ...node, value } : [];
+            });
         } catch (e) {
-            new Logger("FakeNitro").error("Error transforming AST:", e);
+            logger.error("Error transforming AST:", e);
         }
 
         return ast;
-    },
-
-    addFakeNotice(type: FakeNoticeType, node: Array<ReactNode>, fake: boolean) {
-        if (!fake) return node;
-
-        node = Array.isArray(node) ? node : [node];
-
-        switch (type) {
-            case FakeNoticeType.Sticker: {
-                node.push(" This is a FakeNitro sticker and renders like a real sticker only for you. Appears as a link to non-plugin users.");
-
-                return node;
-            }
-            case FakeNoticeType.Emoji: {
-                node.push(" This is a FakeNitro emoji and renders like a real emoji only for you. Appears as a link to non-plugin users.");
-
-                return node;
-            }
-        }
     },
 
     getStickerLink({ format_type, id }: Sticker) {
@@ -801,16 +830,16 @@ export default definePlugin({
 
                     return { cancel: true };
                 }
-                    hasBypass = true;
+                hasBypass = true;
 
-                    const url = new URL(link);
-                    url.searchParams.set("name", sticker.name);
-                    url.searchParams.set("lossless", "true");
+                const url = new URL(link);
+                url.searchParams.set("name", sticker.name);
+                url.searchParams.set("lossless", "true");
 
-                    const linkText = s.hyperLinkText.replaceAll("{{NAME}}", sticker.name);
+                const linkText = s.hyperLinkText.replaceAll("{{NAME}}", sticker.name);
 
-                    messageObj.content += `${getWordBoundary(messageObj.content, messageObj.content.length - 1)}${s.useHyperLinks ? `[${linkText}](${url})` : url}`;
-                    options.stickerIds!.length = 0;
+                messageObj.content += `${getWordBoundary(messageObj.content, messageObj.content.length - 1)}${s.useHyperLinks ? `[${linkText}](${url})` : url}`;
+                options.stickerIds!.length = 0;
 
             }
 
@@ -821,6 +850,8 @@ export default definePlugin({
                     url.searchParams.set("size", s.emojiSize.toString());
                     url.searchParams.set("name", emojiName);
                     url.searchParams.set("lossless", "true");
+                    // Discord serves animated emoji as webp; keep the animated flag so transforms/renders work
+                    if (isAnimated) url.searchParams.set("animated", "true");
 
                     const linkText = s.hyperLinkText.replaceAll("{{NAME}}", emojiName);
                     return `${getWordBoundary(origStr, offset - 1)}${s.useHyperLinks ? `[${linkText}](${url})` : url}${getWordBoundary(origStr, offset + emojiStr.length)}`;
@@ -867,6 +898,7 @@ export default definePlugin({
                 url.searchParams.set("size", s.emojiSize.toString());
                 url.searchParams.set("name", emoji.name);
                 url.searchParams.set("lossless", "true");
+                if (emoji.animated) url.searchParams.set("animated", "true");
 
                 const linkText = s.hyperLinkText.replaceAll("{{NAME}}", emoji.name);
 

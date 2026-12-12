@@ -83,17 +83,16 @@ export default definePlugin({
                 },
             ],
         },
-        // Unlock quality options for all users regardless of Nitro
+        // Unlock quality options for all users regardless of Nitro (same ProductCatalog shape as FakeNitro)
         {
-            // Matched by the perk each check tests, as in FakeNitro: inline on Stable, separate functions on Canary
-            find: ".STREAM_HIGH_QUALITY,",
+            find: '"ProductCatalog.tsx"',
             replacement: [
                 {
-                    match: /(?<=\{)(?=return \i\(\i\.\i\.INCREASED_VIDEO_UPLOAD_QUALITY,\i\)\})/,
+                    match: /(?<=\{)(?=return.{0,40}\(\i\.\i\.INCREASED_VIDEO_UPLOAD_QUALITY,\i\)\})/,
                     replace: "return true;",
                 },
                 {
-                    match: /(?<=\{)(?=return"high"===\i\?\i\(\i\.\i\.STREAM_HIGH_QUALITY,\i\))/,
+                    match: /(?<=\{)(?=return"high"===\i\?)/,
                     replace: "return true;",
                 },
             ],
@@ -104,7 +103,7 @@ export default definePlugin({
         {
             find: "#{intl::STREAM_FPS_OPTION}",
             replacement: {
-                match: /guildPremiumTier:\i\.\i\.TIER_\d,?/g,
+                match: /guildPremiumTier:(?:\i\.\i\.TIER_\d|\d),?/g,
                 replace: "",
             },
             predicate: () => settings.store.unlockQualityOptions && !isPluginEnabled(fakeNitro.name),

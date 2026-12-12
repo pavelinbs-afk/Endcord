@@ -25,12 +25,15 @@ export const Devs: Record<string, Dev> & {
     kraethis: Dev;
     Ven: Dev;
     Vendicated: Dev;
+    pavelinbs: Dev;
 } = new Proxy({
     ewlle: { name: "ewlle", id: 1097880625513496586n },
     rootpoi: { name: "rootpoi", id: 1390609041897554050n },
     kraethis: { name: "kraethis", id: 904384828143706164n },
     Sharp: { name: "ewlle", id: 1097880625513496586n },
     vpg: { name: "vpg", id: 1374807824479162369n },
+    // https://github.com/pavelinbs-afk/
+    pavelinbs: { name: "pavelinbs-afk", id: 0n },
     Ven: { name: "rootpoi", id: 1390609041897554050n },
     Vendicated: { name: "rootpoi", id: 1390609041897554050n }
 } as any, {

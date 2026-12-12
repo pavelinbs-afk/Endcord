@@ -7,13 +7,18 @@
 import "./styles.css";
 
 import { ChatBarButton, ChatBarButtonFactory } from "@api/ChatButtons";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { DeleteIcon } from "@components/Icons";
 import { Devs } from "@utils/constants";
 import { ENDCORD_THEME } from "@utils/css";
 import { t } from "@utils/i18n";
 import { localStorage } from "@utils/localStorage";
 import definePlugin from "@utils/types";
-import { findStoreLazy } from "@webpack";
-import { FluxDispatcher, React, ReactDOM, SelectedChannelStore, UserStore } from "@webpack/common";
+import { wrapMethod } from "@utils/wrapMethod";
+import { findByPropsLazy, findStoreLazy } from "@webpack";
+import { FluxDispatcher, Menu, React, ReactDOM, SelectedChannelStore, UserStore } from "@webpack/common";
+
+const MessageActions = findByPropsLazy("deleteMessage", "startEditMessage");
 
 // ---- Ids ----
 let _idCounter = 0;
@@ -84,18 +89,48 @@ function registerFake(channelId: string, id: string) {
     fakeIds.get(channelId)!.add(id);
 }
 
+function isFake(channelId: string, id: string): boolean {
+    return fakeIds.get(channelId)?.has(id) ?? false;
+}
+
+/** Remove one fake message from the channel, persistence, and tracking. */
+function deleteFake(channelId: string, id: string): boolean {
+    const ids = fakeIds.get(channelId);
+    if (!ids?.has(id)) return false;
+    FluxDispatcher.dispatch({ type: "MESSAGE_DELETE", channelId, id, mlDeleted: true });
+    ids.delete(id);
+    if (!ids.size) fakeIds.delete(channelId);
+    removePersisted(channelId, new Set([id]));
+    return true;
+}
+
 function clearFakes(channelId: string): number {
     const ids = fakeIds.get(channelId);
     if (!ids?.size) return 0;
+    const snapshot = new Set(ids);
     let n = 0;
-    for (const id of ids) {
-        FluxDispatcher.dispatch({ type: "MESSAGE_DELETE", channelId, id, mlDeleted: true });
-        n++;
+    for (const id of snapshot) {
+        if (deleteFake(channelId, id)) n++;
     }
-    removePersisted(channelId, ids);
-    ids.clear();
     return n;
 }
+
+const messageCtxPatch: NavContextMenuPatchCallback = (children, { message }: { message?: { id: string; channel_id: string; }; }) => {
+    if (!message || !isFake(message.channel_id, message.id)) return;
+
+    const group = findGroupChildrenByChildId("copy-text", children) ?? findGroupChildrenByChildId("delete", children) ?? children;
+    const insertAt = Math.max(0, group.findIndex(c => c?.props?.id === "copy-text" || c?.props?.id === "delete") + 1);
+
+    group.splice(insertAt, 0, (
+        <Menu.MenuItem
+            id="endcord-fakedm-delete"
+            label={t("Delete Fake Message")}
+            color="danger"
+            icon={DeleteIcon}
+            action={() => deleteFake(message.channel_id, message.id)}
+        />
+    ));
+};
 
 // ---- Avatar URL ----
 function avatarUrl(user: any): string {
@@ -594,10 +629,12 @@ const FakeDMButton: ChatBarButtonFactory = (props: any) => {
 };
 
 // ---- Plugin ----
+let unwrapDeleteMessage: (() => void) | null = null;
+
 export default definePlugin({
     name: "FakeDM",
     enabledByDefault: false,
-    description: "Injects fake local messages into a DM or group DM. Button in the text bar. Persists across restarts.",
+    description: "Injects fake local messages into a DM or group DM. Button in the text bar. Persists across restarts. Right-click a fake to delete it, or use Discord's Delete.",
     authors: [Devs.vpg],
     dependencies: ["ChatInputButtonAPI"],
 
@@ -606,11 +643,24 @@ export default definePlugin({
         render: FakeDMButton,
     },
 
+    contextMenus: {
+        message: messageCtxPatch,
+    },
+
     start() {
         scheduleRestore();
+        unwrapDeleteMessage = wrapMethod(MessageActions, "deleteMessage", function (original, channelId: string, messageId: string) {
+            if (isFake(channelId, messageId)) {
+                deleteFake(channelId, messageId);
+                return Promise.resolve();
+            }
+            return original.call(this, channelId, messageId);
+        });
     },
 
     stop() {
+        unwrapDeleteMessage?.();
+        unwrapDeleteMessage = null;
         if (_restoreHandler) {
             FluxDispatcher.unsubscribe("CONNECTION_OPEN", _restoreHandler);
             _restoreHandler = null;

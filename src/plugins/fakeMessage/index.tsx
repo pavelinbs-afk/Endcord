@@ -5,14 +5,70 @@
  */
 
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
+import { findGroupChildrenByChildId, NavContextMenuPatchCallback } from "@api/ContextMenu";
+import { DeleteIcon } from "@components/Icons";
 import type { CommandContext } from "@endcord/discord-types";
 import { Devs } from "@utils/constants";
+import { t } from "@utils/i18n";
+import { Logger } from "@utils/Logger";
 import definePlugin from "@utils/types";
-import { findByCodeLazy } from "@webpack";
-import { FluxDispatcher, GuildMemberStore, MessageActions, SnowflakeUtils, UserStore, UserUtils } from "@webpack/common";
+import { wrapMethod } from "@utils/wrapMethod";
+import { findByCodeLazy, findByPropsLazy } from "@webpack";
+import { FluxDispatcher, GuildMemberStore, Menu, MessageActions, SnowflakeUtils, UserStore, UserUtils } from "@webpack/common";
 
+const logger = new Logger("FakeMessage");
+const MessageDeleteActions = findByPropsLazy("deleteMessage", "startEditMessage");
 const createBotMessage = findByCodeLazy('username:"Clyde"');
 const createMessageRecord = findByCodeLazy(".createFromServer(", ".isBlockedForMessage", "messageReference:");
+
+// ---- Fake message tracking ----
+const fakeIds = new Map<string, Set<string>>();
+
+function registerFake(channelId: string, id: string) {
+    if (!fakeIds.has(channelId)) fakeIds.set(channelId, new Set());
+    fakeIds.get(channelId)!.add(id);
+}
+
+function isFake(channelId: string, id: string): boolean {
+    return fakeIds.get(channelId)?.has(id) ?? false;
+}
+
+function deleteFake(channelId: string, id: string): boolean {
+    const ids = fakeIds.get(channelId);
+    if (!ids?.has(id)) return false;
+    FluxDispatcher.dispatch({ type: "MESSAGE_DELETE", channelId, id, mlDeleted: true });
+    ids.delete(id);
+    if (!ids.size) fakeIds.delete(channelId);
+    return true;
+}
+
+function clearFakes(channelId: string): number {
+    const ids = fakeIds.get(channelId);
+    if (!ids?.size) return 0;
+    const snapshot = new Set(ids);
+    let n = 0;
+    for (const id of snapshot) {
+        if (deleteFake(channelId, id)) n++;
+    }
+    return n;
+}
+
+const messageCtxPatch: NavContextMenuPatchCallback = (children, { message }: { message?: { id: string; channel_id: string; }; }) => {
+    if (!message || !isFake(message.channel_id, message.id)) return;
+
+    const group = findGroupChildrenByChildId("copy-text", children) ?? findGroupChildrenByChildId("delete", children) ?? children;
+    const insertAt = Math.max(0, group.findIndex(c => c?.props?.id === "copy-text" || c?.props?.id === "delete") + 1);
+
+    group.splice(insertAt, 0, (
+        <Menu.MenuItem
+            id="endcord-fakemessage-delete"
+            label={t("Delete Fake Message")}
+            color="danger"
+            icon={DeleteIcon}
+            action={() => deleteFake(message.channel_id, message.id)}
+        />
+    ));
+};
 
 async function resolveUser(userOpt: any) {
     let userId = "";
@@ -68,6 +124,8 @@ function showLocalMessage(ctx: CommandContext, user: any, content: string) {
         state: "SENT",
     };
 
+    const track = () => registerFake(ctx.channel.id, messageId);
+
     if (typeof createBotMessage === "function") {
         try {
             const baseBot = createBotMessage({ channelId: ctx.channel.id, content, embeds: [] });
@@ -78,6 +136,7 @@ function showLocalMessage(ctx: CommandContext, user: any, content: string) {
                 flags: 0,
                 state: "SENT"
             }));
+            track();
             return;
         } catch { }
     }
@@ -85,11 +144,13 @@ function showLocalMessage(ctx: CommandContext, user: any, content: string) {
     if (typeof createMessageRecord === "function") {
         try {
             MessageActions.receiveMessage(ctx.channel.id, createMessageRecord(rawMsg));
+            track();
             return;
         } catch { }
     }
 
     sendBotMessage(ctx.channel.id, { ...rawMsg, author: user });
+    track();
 }
 
 // Discord's own ids for Nitro's application, products and plans, as its code lists them
@@ -129,12 +190,34 @@ function showFakeGift(ctx: CommandContext, from: any, kind: string) {
     showLocalMessage(ctx, from, `https://discord.gift/${code}`);
 }
 
+let unwrapDeleteMessage: (() => void) | null = null;
+
 export default definePlugin({
     name: "FakeMessage",
-    description: "Show a fake message as any user with /fakemsg, or a Nitro gift with /fakegift. Only you can see them.",
+    description: "Show a fake message as any user with /fakemsg, or a Nitro gift with /fakegift. Only you can see them. Right-click a fake to delete it, or use Discord's Delete.",
     tags: ["Chat", "Fun"],
     authors: [Devs.rootpoi, Devs.kraethis, Devs.ewlle],
     dependencies: ["CommandsAPI"],
+
+    contextMenus: {
+        message: messageCtxPatch,
+    },
+
+    start() {
+        unwrapDeleteMessage = wrapMethod(MessageDeleteActions, "deleteMessage", function (original, channelId: string, messageId: string) {
+            if (isFake(channelId, messageId)) {
+                deleteFake(channelId, messageId);
+                return Promise.resolve();
+            }
+            return original.call(this, channelId, messageId);
+        });
+    },
+
+    stop() {
+        unwrapDeleteMessage?.();
+        unwrapDeleteMessage = null;
+        fakeIds.clear();
+    },
 
     commands: [
         {
@@ -161,7 +244,7 @@ export default definePlugin({
                     if (!content) return;
                     showLocalMessage(ctx, await resolveUser(findOption(args, "user")), content);
                 } catch (err: any) {
-                    console.error("[FakeMessage] Error executing /fakemsg:", err);
+                    logger.error("Error executing /fakemsg:", err);
                     sendBotMessage(ctx.channel.id, {
                         content: `⚠️ Failed to create fake message: ${err?.message || err}`
                     });
@@ -196,9 +279,23 @@ export default definePlugin({
                     const from = findOption(args, "from");
                     showFakeGift(ctx, from ? await resolveUser(from) : UserStore.getCurrentUser(), findOption(args, "gift", "month"));
                 } catch (err: any) {
-                    console.error("[FakeMessage] Error executing /fakegift:", err);
+                    logger.error("Error executing /fakegift:", err);
                     sendBotMessage(ctx.channel.id, { content: `⚠️ Failed to create the gift: ${err?.message || err}` });
                 }
+            },
+        },
+        {
+            name: "clearfakemsgs",
+            description: "Remove all FakeMessage injections from this channel (local only).",
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            options: [],
+            execute(_args, ctx) {
+                const n = clearFakes(ctx.channel.id);
+                sendBotMessage(ctx.channel.id, {
+                    content: n
+                        ? t("Removed {count} fake message(s) from this channel.", { count: n })
+                        : t("No fake messages to remove in this channel.")
+                });
             },
         },
     ],
