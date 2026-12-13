@@ -4,13 +4,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-import { CspPolicies, ImageAndMediaSrc } from "@main/csp";
 import { DATA_DIR } from "@main/utils/constants";
 import { createHash } from "crypto";
 import { net, session } from "electron";
-import { createReadStream, existsSync } from "fs";
-import { mkdir, readFile, rm, stat, writeFile } from "fs/promises";
-import { createServer, type Server } from "http";
+import { existsSync } from "fs";
+import { mkdir, readFile, rm, writeFile } from "fs/promises";
 import { join } from "path";
 import { pathToFileURL } from "url";
 
@@ -50,22 +48,27 @@ const CACHE_DIR = join(DATA_DIR, "precacheGif", "mediaCache");
 const FILES_DIR = join(CACHE_DIR, "files");
 const INDEX_PATH = join(CACHE_DIR, "index.json");
 
-const MEDIA_URLS = [
-    "*://media.discordapp.net/*",
-    "*://cdn.discordapp.com/*",
-    "*://cdn.discordapp.net/*",
+const OBSERVE_URLS = [
     "*://*.tenor.com/*",
     "*://*.giphy.com/*",
+    "*://*.klipy.com/*",
     "*://images-ext-1.discordapp.net/*",
     "*://images-ext-2.discordapp.net/*",
+    "*://media.discordapp.net/attachments/*",
+    "*://cdn.discordapp.com/attachments/*",
+    "*://media.discordapp.net/external/*",
+    "*://cdn.discordapp.com/external/*",
 ];
 
-let server: Server | null = null;
-let serverPort: number | null = null;
+const MAX_WARM = 2;
+const FETCH_TIMEOUT_MS = 15_000;
+
 let maxBytes = 2 * 1024 * 1024 * 1024;
 let enabled = false;
 let listenersAttached = false;
-let cspHostKey: string | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let activeWarms = 0;
+const warmQueue: string[] = [];
 
 const index = new Map<string, CacheEntry>();
 let hits = 0;
@@ -112,9 +115,17 @@ async function loadIndex() {
     } catch { /* fresh cache */ }
 }
 
-async function saveIndex() {
+async function saveIndexNow() {
     const list = [...index.values()];
     await writeFile(INDEX_PATH, JSON.stringify(list));
+}
+
+function saveIndex() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+        saveTimer = null;
+        void saveIndexNow();
+    }, 1500);
 }
 
 async function enforceLimit() {
@@ -192,92 +203,54 @@ function queueExistingForOcr(force = false) {
     }
 }
 
-function getEntry(key: string) {
-    const entry = index.get(key);
-    if (!entry) return null;
-    const path = join(FILES_DIR, entry.id);
-    if (!existsSync(path)) {
-        index.delete(key);
-        return null;
-    }
-    entry.lastAccessUtc = new Date().toISOString();
-    return { entry, path };
-}
-
-async function warmCache(url: string) {
+async function warmOne(url: string) {
     if (!enabled || pendingFetches.has(url)) return;
     if (!isMediaUrl(url)) return;
-    const key = mediaCacheKey(url);
+    let key: string;
+    try {
+        key = mediaCacheKey(url);
+    } catch {
+        return;
+    }
     if (index.has(key)) return;
 
     pendingFetches.add(url);
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
     try {
-        const res = await net.fetch(url, { bypassCustomProtocolHandlers: true });
+        const res = await net.fetch(url, {
+            bypassCustomProtocolHandlers: true,
+            signal: ac.signal,
+        });
         if (!res.ok) return;
         const buf = Buffer.from(await res.arrayBuffer());
         const type = res.headers.get("content-type") || "application/octet-stream";
         await put(key, buf, type, url);
     } catch {
-        // ignore warm failures
+        // ignore warm failures — never block Discord
     } finally {
+        clearTimeout(timer);
         pendingFetches.delete(url);
     }
 }
 
-function startServer() {
-    if (server && serverPort != null) return Promise.resolve();
-
-    return new Promise<void>((resolve, reject) => {
-        server = createServer(async (req, res) => {
-            try {
-                const id = decodeURIComponent((req.url || "/").slice(1).split("?")[0] || "");
-                if (!/^[a-f0-9]{40}$/i.test(id)) {
-                    res.writeHead(400).end();
-                    return;
-                }
-                const entry = [...index.values()].find(e => e.id === id);
-                if (!entry) {
-                    res.writeHead(404).end();
-                    return;
-                }
-                const path = join(FILES_DIR, entry.id);
-                const st = await stat(path);
-                res.writeHead(200, {
-                    "Content-Type": entry.contentType,
-                    "Content-Length": st.size,
-                    "Cache-Control": "public, max-age=31536000, immutable",
-                    "Access-Control-Allow-Origin": "*",
-                });
-                createReadStream(path).pipe(res);
-                hits++;
-                savedBytes += st.size;
-            } catch {
-                res.writeHead(500).end();
-            }
+function pumpWarm() {
+    while (enabled && activeWarms < MAX_WARM && warmQueue.length) {
+        const url = warmQueue.shift()!;
+        activeWarms++;
+        void warmOne(url).finally(() => {
+            activeWarms--;
+            pumpWarm();
         });
-
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", () => {
-            const addr = server?.address();
-            serverPort = typeof addr === "object" && addr ? addr.port : null;
-            if (serverPort != null) {
-                if (cspHostKey) delete CspPolicies[cspHostKey];
-                cspHostKey = `http://127.0.0.1:${serverPort}`;
-                CspPolicies[cspHostKey] = ImageAndMediaSrc;
-            }
-            resolve();
-        });
-    });
+    }
 }
 
-function stopServer() {
-    server?.close();
-    server = null;
-    serverPort = null;
-    if (cspHostKey) {
-        delete CspPolicies[cspHostKey];
-        cspHostKey = null;
-    }
+function enqueueWarm(url: string) {
+    if (!enabled) return;
+    if (pendingFetches.has(url) || warmQueue.includes(url)) return;
+    if (warmQueue.length > 40) return;
+    warmQueue.push(url);
+    pumpWarm();
 }
 
 function attachWebRequest() {
@@ -285,33 +258,24 @@ function attachWebRequest() {
     listenersAttached = true;
     const ses = session.defaultSession;
 
-    ses.webRequest.onBeforeRequest({ urls: MEDIA_URLS }, (details, callback) => {
-        if (!enabled || !serverPort || details.method !== "GET") {
-            callback({});
-            return;
-        }
-        if (!isMediaUrl(details.url)) {
-            callback({});
-            return;
-        }
-        const key = mediaCacheKey(details.url);
-        const hit = getEntry(key);
-        if (!hit) {
-            misses++;
-            callback({});
-            return;
-        }
-        callback({ redirectURL: `http://127.0.0.1:${serverPort}/${hit.entry.id}` });
-    });
-
-    ses.webRequest.onCompleted({ urls: MEDIA_URLS }, details => {
+    // Observe only — never redirect. Redirecting CDN → localhost broke CSP and starved Discord's connection pool.
+    ses.webRequest.onCompleted({ urls: OBSERVE_URLS }, details => {
         if (!enabled) return;
+        if (details.method !== "GET") return;
         if (details.statusCode < 200 || details.statusCode >= 300) return;
-        if (details.url.startsWith("http://127.0.0.1:")) return;
+        if (details.url.startsWith("http://127.0.0.1:") || details.url.startsWith("https://discord.com")) return;
         if (!isMediaUrl(details.url)) return;
-        const key = mediaCacheKey(details.url);
-        if (index.has(key)) return;
-        void warmCache(details.url);
+        try {
+            const key = mediaCacheKey(details.url);
+            if (index.has(key)) {
+                hits++;
+                return;
+            }
+        } catch {
+            return;
+        }
+        misses++;
+        enqueueWarm(details.url);
     });
 }
 
@@ -320,10 +284,8 @@ export async function startMediaCache(limitBytes = maxBytes) {
     await ensureDirs();
     await loadIndex();
     await loadOcrIndex();
-    await startServer();
     attachWebRequest();
     enabled = true;
-    // Backfill OCR / URL index for everything already on disk
     queueExistingForOcr();
     ocrStatus = getOcrStatus();
     return getStats();
@@ -331,15 +293,19 @@ export async function startMediaCache(limitBytes = maxBytes) {
 
 export async function stopMediaCache() {
     enabled = false;
-    stopServer();
-    // Electron cannot remove webRequest listeners cleanly; handlers no-op when disabled.
+    warmQueue.length = 0;
+    if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        await saveIndexNow();
+    }
     return getStats();
 }
 
 export function getStats(): CacheStats {
     return {
-        running: enabled && serverPort != null,
-        port: serverPort,
+        running: enabled,
+        port: null,
         entryCount: index.size,
         totalBytes,
         hits,

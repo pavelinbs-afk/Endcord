@@ -12,7 +12,7 @@ import { ControlsPanel } from "./components/ControlsPanel";
 export const settings = definePluginSettings({
     enableMediaCache: {
         type: OptionType.BOOLEAN,
-        description: "Cache Discord/Tenor/Giphy media on disk and serve repeats locally.",
+        description: "Passively cache GIF-picker media on disk for OCR search (does not intercept Discord traffic).",
         default: true,
     },
     maxCacheMb: {
