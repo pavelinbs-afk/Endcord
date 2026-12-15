@@ -306,6 +306,19 @@ function Advanced() {
             <Row title={t("Notification Settings")} description={t("Settings for Notifications sent by Endcord. This does NOT include Discord notifications (messages, etc)")}>
                 <button className={cl("button")} onClick={openNotificationSettingsModal}>{t("Open")}</button>
             </Row>
+            {!IS_WEB && (
+                <Row
+                    title={t("DevTools")}
+                    description={t("Opens Discord's developer console. Use this if Ctrl+Alt+O / Ctrl+Shift+I are blocked by another app (for example Radeon hotkeys).")}
+                >
+                    <button
+                        className={cl("button")}
+                        onClick={() => void EndcordNative.native.openDevTools()}
+                    >
+                        {t("Open")}
+                    </button>
+                </Row>
+            )}
             {!IS_WEB && <Switches defs={[{ key: "enableReactDevtools", title: t("Enable React Developer Tools"), restartRequired: true }]} />}
         </Group>
     );

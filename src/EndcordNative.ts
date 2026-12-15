@@ -155,6 +155,7 @@ export default {
         openExternal: (url: string) => invoke<void>(IpcEvents.OPEN_EXTERNAL, url),
         getMemoryStats: () => invoke<MemoryStats>(IpcEvents.GET_MEMORY_STATS),
         trimMemory: () => invoke<number>(IpcEvents.TRIM_MEMORY),
+        openDevTools: () => invoke<boolean>(IpcEvents.OPEN_DEVTOOLS),
         getRendererCss: () => invoke<string>(IpcEvents.GET_RENDERER_CSS),
         onRendererCssUpdate: (cb: (newCss: string) => void) => {
             if (!IS_DEV) return;

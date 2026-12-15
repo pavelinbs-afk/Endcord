@@ -6,6 +6,8 @@
 
 import { addMessagePreEditListener, addMessagePreSendListener, removeMessagePreEditListener, removeMessagePreSendListener } from "@api/MessageEvents";
 import { definePluginSettings } from "@api/Settings";
+import { EndcordModal } from "@components/EndcordModal";
+import { Paragraph } from "@components/Paragraph";
 import type { Emoji, Message, RenderModalProps, Sticker } from "@endcord/discord-types";
 import { StickerFormatType } from "@endcord/discord-types/enums";
 import { ApngBlendOp, ApngDisposeOp, parseAPNG } from "@utils/apng";
@@ -16,7 +18,7 @@ import { Logger } from "@utils/Logger";
 import { parseUrl } from "@utils/misc";
 import definePlugin, { OptionType } from "@utils/types";
 import { findByCodeLazy, findByPropsLazy, proxyLazyWebpack } from "@webpack";
-import { ChannelStore, ConfirmModal, DraftType, EmojiStore, FluxDispatcher, Forms, GuildMemberStore, IconUtils, openModal, PermissionsBits, PermissionStore, StickersStore, UploadHandler, UserSettingsActionCreators, UserSettingsProtoStore, UserStore } from "@webpack/common";
+import { ChannelStore, DraftType, EmojiStore, FluxDispatcher, GuildMemberStore, IconUtils, openModal, PermissionsBits, PermissionStore, StickersStore, UploadHandler, UserSettingsActionCreators, UserSettingsProtoStore, UserStore } from "@webpack/common";
 import { applyPalette, GIFEncoder, quantize } from "gifenc";
 
 const BINARY_READ_OPTIONS = findByPropsLazy("readerFactory");
@@ -248,26 +250,69 @@ function getWordBoundary(origStr: string, offset: number) {
 
 function CannotEmbedNoticeModal({ modalProps, resolve }: { modalProps: RenderModalProps; resolve: (value: boolean) => void; }) {
     const s = settings.use(["disableEmbedPermissionCheck"]);
+    const finish = (ok: boolean) => {
+        resolve(ok);
+        modalProps.onClose();
+    };
     return (
-        <ConfirmModal
+        <EndcordModal
             {...modalProps}
+            size="sm"
             title={t("Hold on!")}
-            subtitle={t("You are trying to send/edit a message that contains a FakeNitro emoji or sticker, however you do not have permissions to embed links in the current channel. Are you sure you want to send this message? Your FakeNitro items will appear as a link only.")}
-            confirmText={t("Send Anyway")}
-            cancelText={t("Cancel")}
-            onConfirm={() => resolve(true)}
-            onCloseCallback={() => setImmediate(() => resolve(false))}
-            checkboxProps={{
-                checked: s.disableEmbedPermissionCheck === true,
-                onChange: checked => s.disableEmbedPermissionCheck = checked
-            }}
-        />
+            actions={[
+                {
+                    text: t("Cancel"),
+                    variant: "secondary",
+                    onClick: () => finish(false)
+                },
+                {
+                    text: t("Send Anyway"),
+                    variant: "primary",
+                    onClick: () => finish(true)
+                }
+            ]}
+        >
+            <Paragraph>
+                {t("You are trying to send/edit a message that contains a FakeNitro emoji or sticker, however you do not have permissions to embed links in the current channel. Are you sure you want to send this message? Your FakeNitro items will appear as a link only.")}
+            </Paragraph>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 12, cursor: "pointer" }}>
+                <input
+                    type="checkbox"
+                    checked={s.disableEmbedPermissionCheck === true}
+                    onChange={e => { s.disableEmbedPermissionCheck = e.currentTarget.checked; }}
+                />
+                <span>{t("Don't ask again")}</span>
+            </label>
+        </EndcordModal>
     );
 }
 
 function showCannotEmbedNotice() {
     return new Promise<boolean>(resolve => {
-        openModal(props => <CannotEmbedNoticeModal modalProps={props} resolve={resolve} />);
+        let settled = false;
+        const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            resolve(ok);
+        };
+        // Broken/missing modal must not hang MessageEvents forever
+        const timer = setTimeout(() => finish(false), 10_000);
+        openModal(props => (
+            <CannotEmbedNoticeModal
+                modalProps={{
+                    ...props,
+                    onClose: () => {
+                        clearTimeout(timer);
+                        finish(false);
+                        props.onClose();
+                    }
+                }}
+                resolve={ok => {
+                    clearTimeout(timer);
+                    finish(ok);
+                }}
+            />
+        ));
     });
 }
 
@@ -812,17 +857,16 @@ export default definePlugin({
                 if (sticker.format_type === StickerFormatType.APNG) {
                     if (!hasAttachmentPerms(channelId)) {
                         openModal(props => (
-                            <ConfirmModal
+                            <EndcordModal
                                 {...props}
+                                size="sm"
                                 title={t("Hold on!")}
-                                confirmText={t("OK")}
-                                variant="primary"
+                                actions={[{ text: t("OK"), variant: "primary", onClick: () => props.onClose() }]}
                             >
-                                <div>
-                                    <Forms.FormText>
-                                        {t("You cannot send this message because it contains an animated FakeNitro sticker, and you do not have permissions to attach files in the current channel. Please remove the sticker to proceed.")}</Forms.FormText>
-                                </div>
-                            </ConfirmModal>
+                                <Paragraph>
+                                    {t("You cannot send this message because it contains an animated FakeNitro sticker, and you do not have permissions to attach files in the current channel. Please remove the sticker to proceed.")}
+                                </Paragraph>
+                            </EndcordModal>
                         ));
                     } else {
                         this.sendAnimatedSticker(link, sticker.id, channelId);

@@ -19,19 +19,48 @@ export default definePlugin({
                 replace: (match, args) => "" +
                     `async ${match}` +
                     `if(await Endcord.Api.MessageEvents._handlePreEdit(${args}))` +
-                    "return Promise.resolve({shouldClear:false,shouldRefocus:true});"
+                    "return Promise.resolve({shouldClear:false,shouldRefocus:true});",
+                noWarn: true,
+            }
+        },
+        // Discord removed `.handleSendMessage,onResize:` from the chat composer.
+        // Hook `_sendMessage` instead — stable across Discord updates.
+        {
+            find: "Finished converting channel to a private channel",
+            replacement: {
+                match: /(async _sendMessage\((\i),(\i),(\i)\)\{)/,
+                replace: `$1if(await Endcord.Api.MessageEvents._handlePreSend($2,$3,$4,{channel:null,content:$3?.content,hasStickers:!!($4?.stickerIds?.length),hasAttachments:!!(($4?.attachmentsToUpload??$4?.attachments)?.length),openWarningPopout:()=>{}}))return Promise.resolve();`
             }
         },
         {
-            find: ".handleSendMessage,onResize:",
-            replacement: {
-                // Keep the send callback async. Discord sometimes drops the async keyword,
-                // and injecting await into a non-async function throws and aborts uploads.
-                match: /(?<=channel:\i\}\)\.then\()(?:async )?(\i=>.+?let (\i)=\i\.\i\.parse\((\i),.+?\.getSendMessageOptions\(\{.+?\}\)?;)(?=.+?(\i)\.flags=)(?<=\)\(({.+?})\)\.then.+?)/,
-                replace: (m, restCode, parsedMessage, channel, options, props) => `async ${restCode
-                    }if(await Endcord.Api.MessageEvents._handlePreSend(${channel}.id,${parsedMessage},${options},${props}))` +
-                    "return{shouldClear:false,shouldRefocus:true};"
-            }
+            find: "Waiting for channel",
+            replacement: [
+                // Race the actual HTTP send — offline/VPN flaps hang REST forever even when channel is "ready".
+                {
+                    match: /let (\i)=function\(\)\{return (\i)\._sendMessage\((\i),(\i),(\i)\)\}/,
+                    replace: (m, s, actions, channelId, msg, opts) =>
+                        `let ${s}=function(){` +
+                        `const ecSend=${actions}._sendMessage(${channelId},${msg},${opts});` +
+                        `const ecTimeout=new Promise((_,rej)=>setTimeout(()=>{` +
+                        `try{Endcord.Api.MessageEvents._failSend(${channelId},${opts}?.nonce)}catch{};` +
+                        `console.warn("[Endcord] send timed out (network)",${channelId});` +
+                        `rej(new Error("[Endcord] send timed out"));` +
+                        `},12000));` +
+                        `return Promise.race([ecSend,ecTimeout])` +
+                        `}`
+                },
+                // whenReady has no timeout; after gateway flaps the composer can wait forever.
+                {
+                    match: /new Promise\(\((\i),(\i)\)=>\{(\i)\.A\.whenReady\((\i),\(\)=>\{(\i)\.info\(`Channel \$\{(\i)\} is ready for sending now\.`\),(\i)\(\)\.then\(\1,\2\)\}\)\}\)/,
+                    replace: (m, resolve, reject, store, channelId, logger, _ch, send) =>
+                        `new Promise((${resolve},${reject})=>{` +
+                        `let ecDone=false;` +
+                        `const ecGo=()=>{if(ecDone)return;ecDone=true;${logger}.info(\`Channel \${${channelId}} is ready for sending now.\`);${send}().then(${resolve},${reject})};` +
+                        `const ecT=setTimeout(()=>{console.warn("[Endcord] Channel",${channelId},"ready wait timed out — sending anyway");ecGo()},3000);` +
+                        `${store}.A.whenReady(${channelId},()=>{clearTimeout(ecT);ecGo()})` +
+                        `})`
+                }
+            ]
         },
         {
             find: '("interactionUsernameProfile',

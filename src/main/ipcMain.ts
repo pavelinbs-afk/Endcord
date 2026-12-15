@@ -70,6 +70,15 @@ handleIpc(IpcEvents.TRIM_MEMORY, ({ sender }) => {
     return win ? trimAndMeasure(win) : 0;
 });
 
+handleIpc(IpcEvents.OPEN_DEVTOOLS, ({ sender }) => {
+    if (sender.isDevToolsOpened()) {
+        sender.focus();
+        return true;
+    }
+    sender.openDevTools({ mode: "detach" });
+    return true;
+});
+
 handleIpc(IpcEvents.OPEN_EXTERNAL, (_, url) => {
     if (!isSafeExternalUrl(url)) throw "Disallowed URL.";
 

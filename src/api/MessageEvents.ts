@@ -6,10 +6,69 @@
 
 import type { Channel, CloudUpload, CustomEmoji, Message } from "@endcord/discord-types";
 import { Logger } from "@utils/Logger";
-import { MessageStore } from "@webpack/common";
+import { findByPropsLazy } from "@webpack";
+import { FluxDispatcher, MessageStore } from "@webpack/common";
 import type { Promisable } from "type-fest";
 
 const MessageEventsLogger = new Logger("MessageEvents", "#e5c890");
+
+/** Discord's FIFO send queue — hangs with draining=true if a REST POST never settles. */
+const MessageQueue: {
+    cancelRequest(nonce: string): void;
+    draining?: boolean;
+    _drainIfNecessary?(): void;
+} = findByPropsLazy("cancelRequest", "cancelPendingSendRequests");
+
+/** PreSend/preEdit listeners must not block Discord forever (modals, hung fetches, etc.). */
+const LISTENER_TIMEOUT_MS = 8_000;
+
+/** Clear a stuck optimistic/pending send when network never answers. */
+export function _failSend(channelId: string, messageId?: string | null) {
+    if (!channelId) return;
+
+    // Abort the in-flight HTTP send and unstick MessageQueue. Promise.race timeouts alone
+    // leave draining=true, so every later send sits forever in the FIFO.
+    try {
+        if (messageId) MessageQueue.cancelRequest(messageId);
+        if (MessageQueue.draining) {
+            MessageQueue.draining = false;
+            MessageQueue._drainIfNecessary?.();
+        }
+    } catch (e) {
+        MessageEventsLogger.error("Failed to unblock MessageQueue\n", e);
+    }
+
+    try {
+        FluxDispatcher.dispatch({
+            type: "MESSAGE_SEND_FAILED",
+            channelId,
+            messageId: messageId || undefined,
+        });
+    } catch (e) {
+        MessageEventsLogger.error("Failed to dispatch MESSAGE_SEND_FAILED\n", e);
+    }
+}
+
+function withTimeout<T>(promise: Promise<T>, label: string): Promise<T | void> {
+    return new Promise(resolve => {
+        const timer = setTimeout(() => {
+            MessageEventsLogger.error(`${label} timed out after ${LISTENER_TIMEOUT_MS}ms — continuing send`);
+            resolve(undefined);
+        }, LISTENER_TIMEOUT_MS);
+
+        promise.then(
+            value => {
+                clearTimeout(timer);
+                resolve(value);
+            },
+            error => {
+                clearTimeout(timer);
+                MessageEventsLogger.error(`${label} threw\n`, error);
+                resolve(undefined);
+            }
+        );
+    });
+}
 
 export interface MessageObject {
     content: string,
@@ -40,6 +99,8 @@ export interface SendMessageOptions extends MessageContentOptions {
     };
     location: string;
     stickerIds?: string[];
+    /** Extra files from preSend listeners; merged into the draft uploads before send */
+    attachmentsToUpload?: CloudUpload[];
 }
 
 export interface SendMessageProps {
@@ -59,13 +120,12 @@ const editListeners = new Set<MessageEditListener>();
 
 export async function _handlePreSend(channelId: string, messageObj: MessageObject, options: SendMessageOptions, props: SendMessageProps) {
     for (const listener of sendListeners) {
-        try {
-            const result = await listener(channelId, messageObj, options, props);
-            if (result?.cancel) {
-                return true;
-            }
-        } catch (e) {
-            MessageEventsLogger.error("MessageSendHandler: Listener encountered an unknown error\n", e);
+        const result = await withTimeout(
+            Promise.resolve().then(() => listener(channelId, messageObj, options, props)),
+            "MessageSendHandler: Listener"
+        );
+        if (result?.cancel) {
+            return true;
         }
     }
     return false;
@@ -73,13 +133,12 @@ export async function _handlePreSend(channelId: string, messageObj: MessageObjec
 
 export async function _handlePreEdit(channelId: string, messageId: string, messageObj: MessageObject) {
     for (const listener of editListeners) {
-        try {
-            const result = await listener(channelId, messageId, messageObj);
-            if (result?.cancel) {
-                return true;
-            }
-        } catch (e) {
-            MessageEventsLogger.error("MessageEditHandler: Listener encountered an unknown error\n", e);
+        const result = await withTimeout(
+            Promise.resolve().then(() => listener(channelId, messageId, messageObj)),
+            "MessageEditHandler: Listener"
+        );
+        if (result?.cancel) {
+            return true;
         }
     }
     return false;

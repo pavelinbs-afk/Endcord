@@ -63,6 +63,11 @@ const OBSERVE_URLS = [
 const MAX_WARM = 2;
 const FETCH_TIMEOUT_MS = 15_000;
 
+// Always drop any CDN→localhost redirect listener from older builds (survives plugin toggle, not process restart).
+try {
+    session.defaultSession.webRequest.onBeforeRequest(null as any);
+} catch { /* ignore */ }
+
 let maxBytes = 2 * 1024 * 1024 * 1024;
 let enabled = false;
 let listenersAttached = false;
@@ -253,30 +258,49 @@ function enqueueWarm(url: string) {
     pumpWarm();
 }
 
+function onCompletedHandler(details: { method: string; statusCode: number; url: string; }) {
+    if (!enabled) return;
+    if (details.method !== "GET") return;
+    if (details.statusCode < 200 || details.statusCode >= 300) return;
+    if (details.url.startsWith("http://127.0.0.1:") || details.url.startsWith("https://discord.com")) return;
+    if (!isMediaUrl(details.url)) return;
+    try {
+        const key = mediaCacheKey(details.url);
+        if (index.has(key)) {
+            hits++;
+            return;
+        }
+    } catch {
+        return;
+    }
+    misses++;
+    enqueueWarm(details.url);
+}
+
 function attachWebRequest() {
     if (listenersAttached) return;
     listenersAttached = true;
     const ses = session.defaultSession;
 
     // Observe only — never redirect. Redirecting CDN → localhost broke CSP and starved Discord's connection pool.
-    ses.webRequest.onCompleted({ urls: OBSERVE_URLS }, details => {
-        if (!enabled) return;
-        if (details.method !== "GET") return;
-        if (details.statusCode < 200 || details.statusCode >= 300) return;
-        if (details.url.startsWith("http://127.0.0.1:") || details.url.startsWith("https://discord.com")) return;
-        if (!isMediaUrl(details.url)) return;
-        try {
-            const key = mediaCacheKey(details.url);
-            if (index.has(key)) {
-                hits++;
-                return;
-            }
-        } catch {
-            return;
-        }
-        misses++;
-        enqueueWarm(details.url);
-    });
+    // Clear any leftover onBeforeRequest from older builds that redirected to localhost.
+    try {
+        ses.webRequest.onBeforeRequest(null as any);
+    } catch { /* ignore */ }
+
+    ses.webRequest.onCompleted({ urls: OBSERVE_URLS }, onCompletedHandler);
+}
+
+function detachWebRequest() {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    const ses = session.defaultSession;
+    try {
+        ses.webRequest.onCompleted(null as any);
+    } catch { /* ignore */ }
+    try {
+        ses.webRequest.onBeforeRequest(null as any);
+    } catch { /* ignore */ }
 }
 
 export async function startMediaCache(limitBytes = maxBytes) {
@@ -294,6 +318,8 @@ export async function startMediaCache(limitBytes = maxBytes) {
 export async function stopMediaCache() {
     enabled = false;
     warmQueue.length = 0;
+    pendingFetches.clear();
+    detachWebRequest();
     if (saveTimer) {
         clearTimeout(saveTimer);
         saveTimer = null;

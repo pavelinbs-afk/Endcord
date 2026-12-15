@@ -38,6 +38,7 @@ export const enum IpcEvents {
 
     GET_MEMORY_STATS = "EndcordGetMemoryStats",
     TRIM_MEMORY = "EndcordTrimMemory",
+    OPEN_DEVTOOLS = "EndcordOpenDevTools",
 
     OPEN_MONACO_EDITOR = "EndcordOpenMonacoEditor",
     GET_MONACO_THEME = "EndcordGetMonacoTheme",
