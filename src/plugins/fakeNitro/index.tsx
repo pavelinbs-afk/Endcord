@@ -831,7 +831,7 @@ export default definePlugin({
             return;
         }
 
-        this.preSend = addMessagePreSendListener(async (channelId, messageObj, options) => {
+        this.preSend = addMessagePreSendListener((channelId, messageObj, options) => {
             const { guildId } = this;
 
             let hasBypass = false;
@@ -887,7 +887,9 @@ export default definePlugin({
 
             }
 
-            if (s.enableEmojiBypass) {
+            const hasCustomEmoji = (messageObj.validNonShortcutEmojis?.length ?? 0) > 0
+                || /<(?:a)?:\w+:\d+>/.test(messageObj.content);
+            if (s.enableEmojiBypass && hasCustomEmoji) {
                 const replaceEmoji = (emojiId: string, emojiName: string, isAnimated: boolean, emojiStr: string, offset: number, origStr: string) => {
                     hasBypass = true;
                     const url = new URL(IconUtils.getEmojiURL({ id: emojiId, animated: isAnimated, size: s.emojiSize }));
@@ -917,16 +919,15 @@ export default definePlugin({
                 });
             }
 
+            // Only become async when we actually need the embed-permission modal.
             if (hasBypass && !s.disableEmbedPermissionCheck && !hasEmbedPerms(channelId)) {
-                if (!await showCannotEmbedNotice()) {
-                    return { cancel: true };
-                }
+                return showCannotEmbedNotice().then(ok => ok ? { cancel: false } : { cancel: true });
             }
 
             return { cancel: false };
         });
 
-        this.preEdit = addMessagePreEditListener(async (channelId, __, messageObj) => {
+        this.preEdit = addMessagePreEditListener((channelId, __, messageObj) => {
             if (!s.enableEmojiBypass) return;
 
             let hasBypass = false;
@@ -950,9 +951,7 @@ export default definePlugin({
             });
 
             if (hasBypass && !s.disableEmbedPermissionCheck && !hasEmbedPerms(channelId)) {
-                if (!await showCannotEmbedNotice()) {
-                    return { cancel: true };
-                }
+                return showCannotEmbedNotice().then(ok => ok ? { cancel: false } : { cancel: true });
             }
 
             return { cancel: false };

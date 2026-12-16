@@ -308,7 +308,8 @@ export default definePlugin({
         encryptionEnabled = false;
     },
 
-    async onBeforeMessageSend(_channelId: string, messageObj: { content: string; }) {
+    onBeforeMessageSend(_channelId: string, messageObj: { content: string; }) {
+        // Sync encrypt — avoid Promise tax on every send while encryption is off.
         if (!encryptionEnabled || !messageObj.content || messageObj.content.trim().length === 0) return;
 
         const encrypted = encrypt(messageObj.content, currentTechnique);

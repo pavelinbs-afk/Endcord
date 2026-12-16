@@ -91,15 +91,18 @@ export default definePlugin({
         }
     },
 
-    async onBeforeMessageSend(_, message) {
+    onBeforeMessageSend(_, message) {
+        // Stay sync when auto-translate is off so every send isn't a Promise.
         if (!settings.store.autoTranslate) return;
         if (!message.content) return;
 
-        setShouldShowTranslateEnabledTooltip?.(true);
-        clearTimeout(tooltipTimeout);
-        tooltipTimeout = setTimeout(() => setShouldShowTranslateEnabledTooltip?.(false), 2000);
+        return (async () => {
+            setShouldShowTranslateEnabledTooltip?.(true);
+            clearTimeout(tooltipTimeout);
+            tooltipTimeout = setTimeout(() => setShouldShowTranslateEnabledTooltip?.(false), 2000);
 
-        const trans = await translate("sent", message.content);
-        message.content = trans.text;
+            const trans = await translate("sent", message.content);
+            message.content = trans.text;
+        })();
     }
 });

@@ -12,32 +12,19 @@ import type { Promisable } from "type-fest";
 
 const MessageEventsLogger = new Logger("MessageEvents", "#e5c890");
 
-/** Discord's FIFO send queue — hangs with draining=true if a REST POST never settles. */
+/** Discord FIFO send queue — abort via cancelRequest only; never force-drain mid-flight. */
 const MessageQueue: {
-    cancelRequest(nonce: string): void;
+    cancelRequest?(nonce: string): void;
+    clear?(): void;
     draining?: boolean;
-    _drainIfNecessary?(): void;
 } = findByPropsLazy("cancelRequest", "cancelPendingSendRequests");
 
-/** PreSend/preEdit listeners must not block Discord forever (modals, hung fetches, etc.). */
-const LISTENER_TIMEOUT_MS = 8_000;
+/** How long an async preSend plugin may block before we skip it. */
+const LISTENER_TIMEOUT_MS = 5_000;
 
-/** Clear a stuck optimistic/pending send when network never answers. */
+/** Mark optimistic message failed in the UI. */
 export function _failSend(channelId: string, messageId?: string | null) {
     if (!channelId) return;
-
-    // Abort the in-flight HTTP send and unstick MessageQueue. Promise.race timeouts alone
-    // leave draining=true, so every later send sits forever in the FIFO.
-    try {
-        if (messageId) MessageQueue.cancelRequest(messageId);
-        if (MessageQueue.draining) {
-            MessageQueue.draining = false;
-            MessageQueue._drainIfNecessary?.();
-        }
-    } catch (e) {
-        MessageEventsLogger.error("Failed to unblock MessageQueue\n", e);
-    }
-
     try {
         FluxDispatcher.dispatch({
             type: "MESSAGE_SEND_FAILED",
@@ -47,6 +34,41 @@ export function _failSend(channelId: string, messageId?: string | null) {
     } catch (e) {
         MessageEventsLogger.error("Failed to dispatch MESSAGE_SEND_FAILED\n", e);
     }
+}
+
+/**
+ * Abort a stuck outbound send without Promise.race / force-drain thrash.
+ * 1) cancelRequest(nonce) → Discord's AbortController should settle the queue item
+ * 2) MESSAGE_SEND_FAILED → undim / fail the optimistic message
+ * 3) if FIFO still stuck shortly after, clear() once as last resort
+ */
+export function _abortStuckSend(channelId: string, nonce?: string | null) {
+    if (!channelId) return;
+
+    MessageEventsLogger.warn("Aborting stuck send", channelId, nonce ?? "");
+
+    try {
+        if (nonce) MessageQueue.cancelRequest?.(nonce);
+    } catch (e) {
+        MessageEventsLogger.error("cancelRequest failed\n", e);
+    }
+
+    _failSend(channelId, nonce);
+
+    window.setTimeout(() => {
+        try {
+            if (MessageQueue.draining) {
+                MessageEventsLogger.warn("MessageQueue still draining after abort — clear()");
+                MessageQueue.clear?.();
+            }
+        } catch (e) {
+            MessageEventsLogger.error("MessageQueue.clear failed\n", e);
+        }
+    }, 800);
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+    return value != null && typeof (value as PromiseLike<unknown>).then === "function";
 }
 
 function withTimeout<T>(promise: Promise<T>, label: string): Promise<T | void> {
@@ -120,12 +142,14 @@ const editListeners = new Set<MessageEditListener>();
 
 export async function _handlePreSend(channelId: string, messageObj: MessageObject, options: SendMessageOptions, props: SendMessageProps) {
     for (const listener of sendListeners) {
-        const result = await withTimeout(
-            Promise.resolve().then(() => listener(channelId, messageObj, options, props)),
-            "MessageSendHandler: Listener"
-        );
-        if (result?.cancel) {
-            return true;
+        try {
+            const ret = listener(channelId, messageObj, options, props);
+            const result = isThenable(ret)
+                ? await withTimeout(Promise.resolve(ret) as Promise<void | { cancel: boolean; }>, "MessageSendHandler: Listener")
+                : ret;
+            if (result?.cancel) return true;
+        } catch (e) {
+            MessageEventsLogger.error("MessageSendHandler: Listener threw\n", e);
         }
     }
     return false;
@@ -133,12 +157,14 @@ export async function _handlePreSend(channelId: string, messageObj: MessageObjec
 
 export async function _handlePreEdit(channelId: string, messageId: string, messageObj: MessageObject) {
     for (const listener of editListeners) {
-        const result = await withTimeout(
-            Promise.resolve().then(() => listener(channelId, messageId, messageObj)),
-            "MessageEditHandler: Listener"
-        );
-        if (result?.cancel) {
-            return true;
+        try {
+            const ret = listener(channelId, messageId, messageObj);
+            const result = isThenable(ret)
+                ? await withTimeout(Promise.resolve(ret) as Promise<void | { cancel: boolean; }>, "MessageEditHandler: Listener")
+                : ret;
+            if (result?.cancel) return true;
+        } catch (e) {
+            MessageEventsLogger.error("MessageEditHandler: Listener threw\n", e);
         }
     }
     return false;

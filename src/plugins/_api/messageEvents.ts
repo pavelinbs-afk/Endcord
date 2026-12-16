@@ -35,29 +35,32 @@ export default definePlugin({
         {
             find: "Waiting for channel",
             replacement: [
-                // Race the actual HTTP send — offline/VPN flaps hang REST forever even when channel is "ready".
+                // Abort-only watchdog: never Promise.race/reject (that left orphans + froze Discord).
+                // Timer is always cleared in finally; on stick we only cancelRequest + fail UI.
                 {
                     match: /let (\i)=function\(\)\{return (\i)\._sendMessage\((\i),(\i),(\i)\)\}/,
                     replace: (m, s, actions, channelId, msg, opts) =>
                         `let ${s}=function(){` +
-                        `const ecSend=${actions}._sendMessage(${channelId},${msg},${opts});` +
-                        `const ecTimeout=new Promise((_,rej)=>setTimeout(()=>{` +
-                        `try{Endcord.Api.MessageEvents._failSend(${channelId},${opts}?.nonce)}catch{};` +
-                        `console.warn("[Endcord] send timed out (network)",${channelId});` +
-                        `rej(new Error("[Endcord] send timed out"));` +
-                        `},12000));` +
-                        `return Promise.race([ecSend,ecTimeout])` +
+                        `let ecDone=false;` +
+                        `const ecOpts=${opts}??{};` +
+                        // Nonce is created inside _sendMessage if missing — pin it here so abort can cancelRequest.
+                        `if(null==ecOpts.nonce)ecOpts.nonce=\`\${Date.now()}\${Math.floor(Math.random()*1e5)}\`;` +
+                        `const ecSend=${actions}._sendMessage(${channelId},${msg},ecOpts);` +
+                        `const ecTimer=setTimeout(()=>{if(ecDone)return;` +
+                        `try{Endcord.Api.MessageEvents._abortStuckSend(${channelId},ecOpts.nonce)}catch{};` +
+                        `},15000);` +
+                        `return ecSend.finally(()=>{ecDone=true;clearTimeout(ecTimer)})` +
                         `}`
                 },
-                // whenReady has no timeout; after gateway flaps the composer can wait forever.
+                // whenReady can wait forever after gateway flaps — send after 3s anyway.
                 {
                     match: /new Promise\(\((\i),(\i)\)=>\{(\i)\.A\.whenReady\((\i),\(\)=>\{(\i)\.info\(`Channel \$\{(\i)\} is ready for sending now\.`\),(\i)\(\)\.then\(\1,\2\)\}\)\}\)/,
                     replace: (m, resolve, reject, store, channelId, logger, _ch, send) =>
                         `new Promise((${resolve},${reject})=>{` +
                         `let ecDone=false;` +
-                        `const ecGo=()=>{if(ecDone)return;ecDone=true;${logger}.info(\`Channel \${${channelId}} is ready for sending now.\`);${send}().then(${resolve},${reject})};` +
+                        `const ecGo=()=>{if(ecDone)return;ecDone=true;clearTimeout(ecT);${logger}.info(\`Channel \${${channelId}} is ready for sending now.\`);${send}().then(${resolve},${reject})};` +
                         `const ecT=setTimeout(()=>{console.warn("[Endcord] Channel",${channelId},"ready wait timed out — sending anyway");ecGo()},3000);` +
-                        `${store}.A.whenReady(${channelId},()=>{clearTimeout(ecT);ecGo()})` +
+                        `${store}.A.whenReady(${channelId},()=>ecGo())` +
                         `})`
                 }
             ]

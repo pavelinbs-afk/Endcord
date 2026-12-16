@@ -119,18 +119,22 @@ export default definePlugin({
         return <MessageAccessory message={props.message} />;
     },
 
-    async onBeforeMessageSend(channelId: string, messageObj: MessageObject, options: SendMessageOptions) {
+    onBeforeMessageSend(channelId: string, messageObj: MessageObject, options: SendMessageOptions) {
+        // Keep sync on the normal send path — `async` here forced a Promise on every message.
         if (!isScheduleModeEnabled) return;
         if (!messageObj.content.trim() && !options.uploads?.length) return;
 
         setScheduleModeEnabled(false);
 
-        let attachments: ScheduledAttachment[] | undefined;
+        if (!options.uploads?.length) {
+            openScheduleTimeModal(channelId, messageObj.content);
+            return { cancel: true };
+        }
 
-        if (options.uploads?.length) {
-            attachments = [];
+        return (async () => {
+            const attachments: ScheduledAttachment[] = [];
 
-            for (const upload of options.uploads) {
+            for (const upload of options.uploads!) {
                 const { file } = upload.item;
 
                 try {
@@ -153,10 +157,10 @@ export default definePlugin({
                     continue;
                 }
             }
-        }
 
-        openScheduleTimeModal(channelId, messageObj.content, attachments);
-        return { cancel: true };
+            openScheduleTimeModal(channelId, messageObj.content, attachments);
+            return { cancel: true };
+        })();
     },
 
     async start() {
