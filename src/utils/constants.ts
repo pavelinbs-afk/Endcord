@@ -17,6 +17,10 @@ export interface Dev {
     name: string;
     id: bigint;
     badge?: boolean;
+    /** GitHub login, used when the author has no Discord id */
+    github?: string;
+    /** Direct avatar URL (GitHub CDN), used when Discord lookup cannot run */
+    avatar?: string;
 }
 
 export const Devs: Record<string, Dev> & {
@@ -33,7 +37,12 @@ export const Devs: Record<string, Dev> & {
     Sharp: { name: "ewlle", id: 1097880625513496586n },
     vpg: { name: "vpg", id: 1374807824479162369n },
     // https://github.com/pavelinbs-afk/
-    pavelinbs: { name: "pavelinbs-afk", id: 0n },
+    pavelinbs: {
+        name: "pavelinbs-afk",
+        id: 0n,
+        github: "pavelinbs-afk",
+        avatar: "https://avatars.githubusercontent.com/u/256831985?v=4"
+    },
     Ven: { name: "rootpoi", id: 1390609041897554050n },
     Vendicated: { name: "rootpoi", id: 1390609041897554050n }
 } as any, {
@@ -62,6 +71,20 @@ export const DevsById = /* #__PURE__*/ (() =>
 )() as Record<string, Dev>;
 
 export const EndcordDevs = Devs;
+
+export function findDevForUser(user: { id?: string; username?: string; }): Dev | undefined {
+    const username = user.username?.toLowerCase();
+    for (const dev of Object.values(Devs)) {
+        if (!dev || typeof dev !== "object") continue;
+        if (user.id && dev.id !== 0n && String(dev.id) === String(user.id)) return dev;
+        if (username && (dev.name.toLowerCase() === username || dev.github?.toLowerCase() === username)) return dev;
+    }
+    return undefined;
+}
+
+export function githubAvatarUrl(avatar: string, size: number) {
+    return `${avatar}${avatar.includes("?") ? "&" : "?"}s=${size}`;
+}
 
 
 

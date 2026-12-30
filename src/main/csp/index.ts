@@ -38,6 +38,7 @@ export const CspPolicies: PolicyMap = {
     // Plugins like ClearURLs, Animalese and the Control Center's version check fetch from here too
     "github.com": [...ImageAndCssSrc, "media-src"],
     "raw.githubusercontent.com": [...ImageAndCssSrc, "media-src"],
+    "avatars.githubusercontent.com": ImageOnly, // Plugin author avatars from GitHub
     "*.gitlab.io": ThemeSrc, // GitLab pages, used by some themes
     "gitlab.com": ThemeSrc, // GitLab raw, used by some themes
     "*.codeberg.page": ThemeSrc, // Codeberg pages, used by some themes

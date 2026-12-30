@@ -211,7 +211,7 @@ export default (): LangTable => ({
     "GuildPickerDumper": "Menú contextual para descargar los emojis y stickers de un servidor.",
     "HideChatButtons": "Permite ocultar los botones del chat",
     "HideMedia": "Oculta adjuntos e incrustaciones de mensajes concretos con un botón",
-    "HideMessages": "Oculta mensajes y chats privados hasta reiniciar.",
+    "HideMessages": "Oculta mensajes y chats privados en local. Se pueden restaurar sin reiniciar.",
     "HideServers": "Oculta servidores de la lista y del selector rápido con clic derecho",
     "HideSuggestedChannels": "Descarta automáticamente la sección de canales 'Sugeridos'",
     "HomeTyping": "El botón de inicio muestra 'escribiendo' si alguien te escribe por privado",

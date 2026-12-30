@@ -211,7 +211,7 @@ export default (): LangTable => ({
     "GuildPickerDumper": "Bir sunucunun emoji ve çıkartmalarını indirmek için sağ tık menüsü.",
     "HideChatButtons": "Sohbet butonlarını gizlemeni sağlar",
     "HideMedia": "Üzerine gelince çıkan butonla tek tek mesajların eklerini ve önizlemelerini gizle",
-    "HideMessages": "Mesajları ve DM'leri yeniden başlatana kadar geçici olarak gizle.",
+    "HideMessages": "Mesajları ve DM'leri yerelde gizle. Gizlenen mesajlar yeniden başlatmadan geri getirilebilir.",
     "HideServers": "Sunuculara sağ tıklayıp onları sunucu listesinden ve hızlı geçişten gizle",
     "HideSuggestedChannels": "'Önerilen' kanallar bölümünü otomatik kapatır",
     "HomeTyping": "DM'lerinden biri yazarken ana sayfa butonunu yazıyor göstergesine çevirir",

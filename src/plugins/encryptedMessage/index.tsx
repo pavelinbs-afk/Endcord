@@ -289,7 +289,7 @@ export default definePlugin({
     name: "EncryptedMessage",
     enabledByDefault: false,
     description: "Encrypts your messages with 400 unique techniques (0–399). Only those who know the key can decrypt.",
-    authors: [Devs.vpg],
+    authors: [Devs.vpg, Devs.pavelinbs],
     dependencies: ["ChatInputButtonAPI", "MessageEventsAPI", "MessageAccessoriesAPI"],
 
     chatBarButton: {

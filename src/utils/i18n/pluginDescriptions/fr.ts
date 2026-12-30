@@ -211,7 +211,7 @@ export default (): LangTable => ({
     "GuildPickerDumper": "Menu contextuel pour télécharger les emojis et autocollants d'un serveur.",
     "HideChatButtons": "Permet de masquer les boutons du chat",
     "HideMedia": "Masquez pièces jointes et intégrations d'un message via un bouton au survol",
-    "HideMessages": "Masque temporairement messages et MP jusqu'au redémarrage.",
+    "HideMessages": "Masque messages et MP localement. Les messages masqués peuvent être restaurés sans redémarrer.",
     "HideServers": "Masquez des serveurs de la liste et du sélecteur rapide au clic droit",
     "HideSuggestedChannels": "Ferme automatiquement la section des salons « Suggérés »",
     "HomeTyping": "Le bouton d'accueil devient un indicateur de saisie quand quelqu'un vous écrit en MP",

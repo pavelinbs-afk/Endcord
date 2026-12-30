@@ -1,4 +1,4 @@
-// Endcord 2eea14e
+// Endcord 605c79d
 // Version: 4.1.3
 // Standalone: false
 // Platform: win32

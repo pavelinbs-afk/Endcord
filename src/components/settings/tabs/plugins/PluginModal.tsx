@@ -15,7 +15,7 @@ import ErrorBoundary from "@components/ErrorBoundary";
 import { RenderModalProps, User } from "@endcord/discord-types";
 import { debounce } from "@shared/debounce";
 import { BAN_RISK, BAN_RISK_LEAD } from "@utils/banRisk";
-import { Devs, REPO_URL } from "@utils/constants";
+import { Devs, findDevForUser, githubAvatarUrl, REPO_URL } from "@utils/constants";
 import { classNameFactory } from "@utils/css";
 import { useI18n } from "@utils/i18n";
 import { proxyLazy } from "@utils/lazy";
@@ -80,8 +80,12 @@ export default function PluginModal({ plugin, onRestartNeeded, onClose, transiti
 
     const customAuthors = useMemo(() => {
         const list = plugin.authors?.length ? plugin.authors : [Devs.rootpoi, Devs.kraethis, Devs.ewlle];
-        // Several author names can point at the same account; show each person once
-        return list.filter((a, i) => list.findIndex(b => String(b.id) === String(a.id)) === i);
+        // Several author names can point at the same account; show each person once.
+        // Authors without a Discord id (id 0) are matched by name so they are not collapsed together.
+        return list.filter((a, i) => list.findIndex(b => {
+            if (a.id && a.id !== 0n) return String(b.id) === String(a.id);
+            return b.name === a.name;
+        }) === i);
     }, [plugin.authors]);
 
     // avoid layout shift by showing dummy users while loading users
@@ -94,7 +98,8 @@ export default function PluginModal({ plugin, onRestartNeeded, onClose, transiti
             const list: Partial<User>[] = [];
             for (const user of customAuthors.slice(0, 6)) {
                 try {
-                    const idStr = user.id ? String(user.id) : undefined;
+                    // id 0 means there is no Discord account to look up — use the GitHub identity instead
+                    const idStr = user.id && user.id !== 0n ? String(user.id) : undefined;
                     const cached = idStr ? UserStore.getUser(idStr) : null;
                     if (cached) {
                         list.push(cached);
@@ -102,10 +107,13 @@ export default function PluginModal({ plugin, onRestartNeeded, onClose, transiti
                     }
                     const author = idStr
                         ? await UserUtils.getUser(idStr).catch(() => makeDummyUser({ username: user.name, id: idStr }))
-                        : makeDummyUser({ username: user.name });
+                        : makeDummyUser({ username: user.name, id: `gh-${user.github ?? user.name}` });
                     list.push(author);
                 } catch {
-                    list.push(makeDummyUser({ username: user.name, id: user.id ? String(user.id) : undefined }));
+                    list.push(makeDummyUser({
+                        username: user.name,
+                        id: user.id && user.id !== 0n ? String(user.id) : `gh-${user.github ?? user.name}`
+                    }));
                 }
             }
             if (active) setAuthors(list);
@@ -245,7 +253,12 @@ export default function PluginModal({ plugin, onRestartNeeded, onClose, transiti
                                     >
                                         <img
                                             className={AvatarStyles.avatar}
-                                            src={user.getAvatarURL(void 0, 80, true)}
+                                            src={(() => {
+                                                const dev = findDevForUser(user);
+                                                return dev?.avatar
+                                                    ? githubAvatarUrl(dev.avatar, 80)
+                                                    : user.getAvatarURL(void 0, 80, true);
+                                            })()}
                                             alt={user.username}
                                             title={user.username}
                                         />

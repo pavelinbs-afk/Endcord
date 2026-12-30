@@ -10,7 +10,7 @@ import { useSettings } from "@api/Settings";
 import { EndcordModal } from "@components/EndcordModal";
 import { Link } from "@components/Link";
 import { RenderModalProps, User } from "@endcord/discord-types";
-import { Devs } from "@utils/constants";
+import { Devs, findDevForUser, githubAvatarUrl } from "@utils/constants";
 import { classNameFactory } from "@utils/css";
 import { fetchUserProfile } from "@utils/discord";
 import { useI18n } from "@utils/i18n";
@@ -40,8 +40,12 @@ function ContributorModal({ user, modalProps }: { user: User; modalProps: Render
             fetchUserProfile(user.id);
     }, [user.id, user.bot, profile]);
 
-    const githubName = profile?.connectedAccounts?.find(a => a.type === "github")?.name;
+    const knownDev = findDevForUser(user);
+    const githubName = profile?.connectedAccounts?.find(a => a.type === "github")?.name ?? knownDev?.github;
     const website = profile?.connectedAccounts?.find(a => a.type === "domain")?.name;
+    const avatarSrc = knownDev?.avatar
+        ? githubAvatarUrl(knownDev.avatar, 512)
+        : user.getAvatarURL(void 0, 512, true);
 
     const plugins = useMemo(() => {
         // Authors come from what the build read where it could, so the code of every plugin isn't loaded to list them
@@ -71,7 +75,7 @@ function ContributorModal({ user, modalProps }: { user: User; modalProps: Render
                 <div className="vc-plugin-modal-header">
                     <img
                         className={cl("avatar")}
-                        src={user.getAvatarURL(void 0, 512, true)}
+                        src={avatarSrc}
                         alt=""
                     />
                     <Forms.FormTitle tag="h2" className={cl("name")}>{user.username}</Forms.FormTitle>
